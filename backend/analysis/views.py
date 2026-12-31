@@ -1,0 +1,204 @@
+import json
+from pathlib import Path
+
+from django.contrib.auth import authenticate, get_user_model, login, logout
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
+from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
+from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
+from django.views.decorators.http import require_POST
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.response import Response
+
+import engine
+
+from .models import Job, Question
+from .serializers import JobListSerializer, JobSerializer, QuestionSerializer
+from .storage import remove_context
+
+VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".mpg", ".mpeg", ".m4v", ".flv"}
+
+
+def options(raw):
+    def n(key, default, lo, hi):
+        try:
+            return min(hi, max(lo, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    m = raw.get("models", [])
+    return {
+        "frames": n("frames", 16, 8, 32),
+        "clips": n("clips", 2, 1, 4),
+        "keyframes": n("keyframes", 4, 2, 6),
+        **{k: raw.get(k) is True for k in ("clip", "blip", "yolos", "qwen")},
+        "models": [
+            k
+            for k in ("ucf101", "dcsass", "kinetics400")
+            if isinstance(m, list) and k in m
+        ],
+    }
+
+
+@ensure_csrf_cookie
+def me(request):
+    user = (
+        {"id": request.user.id, "username": request.user.get_username()}
+        if request.user.is_authenticated
+        else None
+    )
+    return JsonResponse({"user": user})
+
+
+def body(request):
+    try:
+        data = json.loads(request.body)
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+@csrf_protect
+@require_POST
+def signin(request):
+    data = body(request)
+    user = authenticate(
+        request,
+        username=data.get("username", ""),
+        password=data.get("password", ""),
+    )
+    if user is None:
+        return JsonResponse({"error": "Invalid username or password."}, status=400)
+    login(request, user)
+    return JsonResponse({"user": {"id": user.id, "username": user.username}})
+
+
+@csrf_protect
+@require_POST
+def signup(request):
+    data = body(request)
+    name = str(data.get("username", "")).strip()
+    pw = str(data.get("password", ""))
+    User = get_user_model()
+    u = User(username=name)
+    try:
+        u.full_clean(exclude=["password"])
+        validate_password(pw, u)
+        u.set_password(pw)
+        u.save()
+    except (ValidationError, IntegrityError) as e:
+        message = "; ".join(getattr(e, "messages", ["Username already exists."]))
+        return JsonResponse({"error": message}, status=400)
+    login(request, u)
+    return JsonResponse({"user": {"id": u.id, "username": u.username}}, status=201)
+
+
+@csrf_protect
+@require_POST
+def signout(request):
+    logout(request)
+    return JsonResponse({"ok": True})
+
+
+@api_view(["GET"])
+def status(request):
+    return Response(engine.readiness())
+
+
+@api_view(["GET", "POST"])
+@parser_classes([MultiPartParser, FormParser])
+def jobs(request):
+    if request.method == "GET":
+        items = Job.objects.filter(owner=request.user)[:100]
+        return Response(JobListSerializer(items, many=True).data)
+    f = request.FILES.get("file")
+    kind = request.data.get("kind")
+    if not f or kind not in ("video", "skeleton"):
+        return Response({"error": "Choose file and valid input type."}, status=400)
+    if not 0 < f.size <= 500 * 1024 * 1024:
+        return Response({"error": "File must be 1 byte to 500 MB."}, status=413)
+    allowed_ext = VIDEO_EXT if kind == "video" else {".mat", ".npy"}
+    if Path(f.name).suffix.lower() not in allowed_ext:
+        return Response({"error": "Unsupported input format."}, status=400)
+    try:
+        raw = json.loads(request.data.get("config", "{}"))
+        if not isinstance(raw, dict):
+            raise ValueError()
+    except (ValueError, TypeError):
+        return Response({"error": "Invalid configuration."}, status=400)
+    job = Job.objects.create(
+        owner=request.user,
+        kind=kind,
+        filename=Path(f.name).name[:255],
+        source=f,
+        config=options(raw),
+    )
+    return Response(JobListSerializer(job).data, status=201)
+
+
+@api_view(["GET", "DELETE"])
+def job_detail(request, id):
+    if request.method == "GET":
+        j = get_object_or_404(
+            Job.objects.prefetch_related("questions"),
+            id=id,
+            owner=request.user,
+        )
+        return Response(JobSerializer(j).data)
+    with transaction.atomic():
+        j = get_object_or_404(
+            Job.objects.select_for_update(),
+            id=id,
+            owner=request.user,
+        )
+        if j.state == "running" or j.questions.filter(state="running").exists():
+            return Response(
+                {"error": "Wait for active inference before deleting."},
+                status=409,
+            )
+        source = j.source
+        job_id = j.id
+        j.delete()
+        transaction.on_commit(lambda: (source.delete(save=False), remove_context(job_id)))
+    return Response(status=204)
+
+
+@api_view(["POST"])
+def ask(request, id):
+    q = str(request.data.get("question", "")).strip()
+    if not q or len(q) > 500:
+        return Response({"error": "Enter a question of 1–500 characters."}, status=400)
+    with transaction.atomic():
+        j = get_object_or_404(
+            Job.objects.select_for_update(),
+            id=id,
+            owner=request.user,
+            state="complete",
+            kind="video",
+        )
+        if not j.context_ready:
+            return Response(
+                {"error": "Successful CLIP inference is required."},
+                status=409,
+            )
+        if j.questions.filter(state__in=["queued", "running"]).exists():
+            return Response({"error": "A question is already pending."}, status=409)
+        if j.questions.count() >= 100:
+            return Response({"error": "Question limit reached."}, status=409)
+        a = Question.objects.create(
+            job=j,
+            question=q,
+            verify=request.data.get("verify", True) is True,
+        )
+    return Response(QuestionSerializer(a).data, status=201)
+
+
+@api_view(["GET"])
+def report(request, id):
+    j = get_object_or_404(Job, id=id, owner=request.user, state="complete")
+    return Response(
+        {**j.report, "questions": QuestionSerializer(j.questions, many=True).data}
+    )
