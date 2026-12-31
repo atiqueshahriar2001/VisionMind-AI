@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -147,6 +147,16 @@ function Auth({ onUser }) {
   return (
     <div className="auth-shell">
       <div className="auth-hero">
+        <img
+          className="hero-bg"
+          src="/hero.webp"
+          srcSet="/hero-640.webp 640w, /hero-1024.webp 1024w, /hero-1440.webp 1440w, /hero-1920.webp 1920w, /hero-2560.webp 2560w"
+          sizes="100vw"
+          alt=""
+          aria-hidden="true"
+          loading="eager"
+          fetchPriority="high"
+        />
         <Logo />
         <div>
           <div className="eyebrow">LOCAL MULTIMODAL RESEARCH SYSTEM</div>
