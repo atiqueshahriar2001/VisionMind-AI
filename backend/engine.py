@@ -22,7 +22,7 @@ HF_MODELS = {
     "clip": "openai/clip-vit-base-patch32",
     "blip": "Salesforce/blip-image-captioning-base",
     "yolos": "hustvl/yolos-tiny",
-    "qwen": "Qwen/Qwen2.5-1.5B-Instruct",
+    "qwen": "Qwen/Qwen2.5-0.5B-Instruct",
     "kinetics400": KINETICS,
 }
 TITLES = {
@@ -76,14 +76,14 @@ def readiness():
         },
         "checkpoint_dir": str(CHECKPOINTS),
         "hf_models": HF_MODELS,
-        "cpu_threads": min(4, os.cpu_count() or 2),
+        "cpu_threads": min(2, os.cpu_count() or 2),
     }
 
 
 def torch_device():
     import torch
 
-    torch.set_num_threads(min(4, os.cpu_count() or 2))
+    torch.set_num_threads(min(2, os.cpu_count() or 2))
     device = (
         "cuda"
         if torch.cuda.is_available() and os.getenv("VISIONMIND_CPU", "0") != "1"
@@ -94,6 +94,12 @@ def torch_device():
 
 def release():
     gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
     if "torch" in sys.modules:
         import torch
 
@@ -227,7 +233,39 @@ def load_videomae(key):
             use_mean_pooling=True,
         )
         m = VideoMAEForVideoClassification(config)
-        m.load_state_dict(ck["state"], strict=True)
+
+        # Compatibility with checkpoints using legacy attention bias names.
+        state = ck["state"]
+        expected = m.state_dict()
+        renamed = 0
+
+        for layer in range(config.num_hidden_layers):
+            prefix = f"videomae.encoder.layer.{layer}.attention.attention."
+
+            for old_suffix, new_suffix in (
+                ("query.bias", "q_bias"),
+                ("value.bias", "v_bias"),
+            ):
+                old_key = prefix + old_suffix
+                new_key = prefix + new_suffix
+
+                if old_key in state and new_key in expected:
+                    if new_key in state:
+                        raise RuntimeError(f"Duplicate bias key: {new_key}")
+
+                    if state[old_key].shape != expected[new_key].shape:
+                        raise RuntimeError(f"Bias shape mismatch: {old_key}")
+
+                    state[new_key] = state.pop(old_key)
+                    renamed += 1
+
+        del expected
+
+        if renamed:
+            print(f"VideoMAE {key}: remapped {renamed} attention bias keys", flush=True)
+
+        m.load_state_dict(state, strict=True)
+        del state
         del ck
     return m.to(device).eval(), names, device
 
@@ -418,7 +456,7 @@ def evidence_text(report):
     return "\n".join(rows)
 
 
-def qwen_chat(system, user, max_tokens=180):
+def qwen_chat(system, user, max_tokens=128):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch, device = torch_device()
@@ -442,13 +480,14 @@ def qwen_chat(system, user, max_tokens=180):
             tokenize=False,
             add_generation_prompt=True,
         )
-        inp = tok(text, return_tensors="pt", truncation=True, max_length=3000).to(
+        inp = tok(text, return_tensors="pt", truncation=True, max_length=1536).to(
             device
         )
         with torch.inference_mode():
             out = m.generate(
                 **inp,
                 max_new_tokens=max_tokens,
+                max_time=90.0,
                 do_sample=False,
                 pad_token_id=tok.eos_token_id,
             )
