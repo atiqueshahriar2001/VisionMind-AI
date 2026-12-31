@@ -149,9 +149,7 @@ function Auth({ onUser }) {
       <div className="auth-hero">
         <img
           className="hero-bg"
-          src="/hero.webp"
-          srcSet="/hero-640.webp 640w, /hero-1024.webp 1024w, /hero-1440.webp 1440w, /hero-1920.webp 1920w, /hero-2560.webp 2560w"
-          sizes="100vw"
+          src="/hero.svg"
           alt=""
           aria-hidden="true"
           loading="eager"
