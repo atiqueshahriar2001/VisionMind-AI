@@ -135,7 +135,7 @@ Apply migrations and verify configuration:
 
 ```bash
 cd /var/www/VisionMind-AI/frontend
-npm ci
+npm install
 npm run build
 ```
 
