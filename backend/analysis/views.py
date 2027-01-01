@@ -1,6 +1,9 @@
 import json
-from pathlib import Path
+import os
+import requests
 
+from pathlib import Path
+from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
@@ -18,6 +21,39 @@ import engine
 from .models import Job, Question
 from .serializers import JobListSerializer, JobSerializer, QuestionSerializer
 from .storage import remove_context
+
+TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+
+
+def verify_turnstile(token, request):
+    if not settings.TURNSTILE_ENABLED:
+        return True
+
+    secret = settings.TURNSTILE_SECRET_KEY
+
+    if not secret or not isinstance(token, str) or not token.strip():
+        return False
+
+    try:
+        response = requests.post(
+            TURNSTILE_VERIFY_URL,
+            data={
+                "secret": secret,
+                "response": token,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        result = response.json()
+
+        return (
+            result.get("success") is True
+            and result.get("hostname") == "visionmind-ai.online"
+        )
+
+    except (requests.RequestException, ValueError):
+        return False
+
 
 VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".mpg", ".mpeg", ".m4v", ".flv"}
 
@@ -65,6 +101,13 @@ def body(request):
 @require_POST
 def signin(request):
     data = body(request)
+
+    if not verify_turnstile(data.get("turnstileToken"), request):
+        return JsonResponse(
+            {"error": "Security verification failed. Please try again."},
+            status=400,
+        )
+
     user = authenticate(
         request,
         username=data.get("username", ""),
@@ -80,6 +123,13 @@ def signin(request):
 @require_POST
 def signup(request):
     data = body(request)
+
+    if not verify_turnstile(data.get("turnstileToken"), request):
+        return JsonResponse(
+            {"error": "Security verification failed. Please try again."},
+            status=400,
+        )
+
     name = str(data.get("username", "")).strip()
     pw = str(data.get("password", ""))
     User = get_user_model()

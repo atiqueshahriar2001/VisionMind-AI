@@ -26,6 +26,8 @@ def env_bool(key, default):
         return default
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
+TURNSTILE_ENABLED = env_bool("TURNSTILE_ENABLED", True)
+TURNSTILE_SECRET_KEY = os.getenv("TURNSTILE_SECRET_KEY", "")
 
 DEBUG = False
 ALLOWED_HOSTS = env_list(

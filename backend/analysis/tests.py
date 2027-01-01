@@ -129,11 +129,16 @@ class WorkspaceTests(APITestCase):
         )
         me = c.get("/api/auth/me/")
         token = me.cookies["csrftoken"].value
-        r = c.post(
-            "/api/auth/login/",
-            {"username": "alice", "password": "strongpass234!"},
-            format="json",
-            HTTP_X_CSRFTOKEN=token,
-        )
+        with patch(
+            "analysis.views.verify_turnstile",
+            return_value=True,
+        ):
+            r = c.post(
+                "/api/auth/login/",
+                {"username": "alice", "password": "strongpass234!"},
+                format="json",
+                HTTP_X_CSRFTOKEN=token,
+            )
         self.assertEqual(r.status_code, 200)
         self.assertEqual(c.get("/api/jobs/").status_code, 200)
+

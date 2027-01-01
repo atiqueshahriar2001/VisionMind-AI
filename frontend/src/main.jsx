@@ -36,6 +36,8 @@ const API_BASE = (
   import.meta.env.VITE_API_BASE_URL ?? 'https://api.visionmind-ai.online'
 ).replace(/\/+$/, '');
 
+const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY;
+
 const cookie = (name) =>
   document.cookie
     .split('; ')
@@ -126,21 +128,86 @@ function Auth({ onUser }) {
   const [pw, setPw] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const turnstileContainer = useRef(null);
+  const turnstileWidget = useRef(null);
 
-  async function submit(e) {
+  useEffect(() => {
+    if (!TURNSTILE_SITE_KEY) {
+      setErr('Turnstile Site Key is not configured.');
+      return;
+    }
+
+    const renderWidget = () => {
+      if (!window.turnstile || !turnstileContainer.current) return;
+      if (turnstileWidget.current !== null) return;
+
+      turnstileWidget.current = window.turnstile.render(
+        turnstileContainer.current,
+        {
+          sitekey: TURNSTILE_SITE_KEY,
+          callback: (token) => setTurnstileToken(token),
+          'expired-callback': () => setTurnstileToken(''),
+          'error-callback': () => setTurnstileToken(''),
+          theme: 'auto',
+        }
+      );
+    };
+
+    let script = document.getElementById('cloudflare-turnstile-script');
+
+    if (!script) {
+      script = document.createElement('script');
+      script.id = 'cloudflare-turnstile-script';
+      script.src =
+        'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.defer = true;
+      script.onload = renderWidget;
+      document.head.appendChild(script);
+    } else if (window.turnstile) {
+      renderWidget();
+    } else {
+      script.addEventListener('load', renderWidget);
+    }
+
+    return () => {
+      if (turnstileWidget.current !== null && window.turnstile) {
+        window.turnstile.remove(turnstileWidget.current);
+        turnstileWidget.current = null;
+      }
+      script?.removeEventListener('load', renderWidget);
+    };
+  }, []);
+
+    async function submit(e) {
     e.preventDefault();
     setErr('');
+
+    if (!turnstileToken) {
+      setErr('Please complete the security verification.');
+      return;
+    }
+
     setBusy(true);
     try {
       const r = await api('auth/' + mode + '/', {
         method: 'POST',
-        body: JSON.stringify({ username: name, password: pw }),
+        body: JSON.stringify({
+          username: name,
+          password: pw,
+          turnstileToken,
+        }),
       });
       onUser(r.user);
     } catch (e) {
       setErr(e.message);
     } finally {
       setBusy(false);
+      setTurnstileToken('');
+      if (window.turnstile && turnstileWidget.current !== null) {
+        window.turnstile.reset(turnstileWidget.current);
+      }
     }
   }
 
@@ -211,6 +278,10 @@ function Auth({ onUser }) {
                 onChange={(e) => setPw(e.target.value)}
               />
             </label>
+            <div
+              ref={turnstileContainer}
+              className="turnstile-container"
+            />
             <Alert>{err}</Alert>
             <button className="primary w-full" disabled={busy}>
               {busy
@@ -220,11 +291,17 @@ function Auth({ onUser }) {
                   : 'Create account'}
             </button>
           </form>
-          <button
+         <button
             className="text-mint mt-5 text-sm"
             onClick={() => {
               setMode(mode === 'login' ? 'register' : 'login');
               setErr('');
+
+              setTurnstileToken('');
+
+              if (window.turnstile && turnstileWidget.current !== null) {
+                window.turnstile.reset(turnstileWidget.current);
+              }
             }}
           >
             {mode === 'login'
