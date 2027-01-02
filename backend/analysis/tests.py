@@ -1,8 +1,10 @@
 import json
+import hashlib
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from rest_framework.test import APIClient, APITestCase
@@ -10,8 +12,9 @@ from rest_framework.test import APIClient, APITestCase
 from analysis.management.commands.run_worker import claim, run_job, run_question
 from analysis.models import Job, Question
 from analysis.storage import load_context, save_context
+from analysis.views import username_rate_key
 
-
+@override_settings(SECURE_SSL_REDIRECT=False)
 class WorkspaceTests(APITestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
@@ -108,6 +111,30 @@ class WorkspaceTests(APITestCase):
         r = self.client.get(f"/api/jobs/{j.pk}/")
         self.assertEqual(r.data["questions"][0]["result"]["answer"], "Simulated answer")
 
+    def test_other_user_cannot_access_report_or_ask(self):
+        j = self.create_job()
+
+        Job.objects.filter(pk=j.pk).update(
+            state="complete",
+            progress=100,
+            context_ready=True,
+            report={"kind": "video", "summary": "Test"},
+        )
+
+        self.client.force_login(self.bob)
+
+        report_response = self.client.get(
+            f"/api/jobs/{j.pk}/report/"
+        )
+        self.assertEqual(report_response.status_code, 404)
+
+        ask_response = self.client.post(
+            f"/api/jobs/{j.pk}/ask/",
+            {"question": "What is visible?"},
+            format="json",
+        )
+        self.assertEqual(ask_response.status_code, 404)
+
     def test_invalid_upload(self):
         r = self.client.post(
             "/api/jobs/",
@@ -118,6 +145,7 @@ class WorkspaceTests(APITestCase):
 
     def test_auth_csrf(self):
         c = APIClient(enforce_csrf_checks=True)
+
         self.assertEqual(c.get("/api/jobs/").status_code, 403)
         self.assertEqual(
             c.post(
@@ -142,3 +170,60 @@ class WorkspaceTests(APITestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(c.get("/api/jobs/").status_code, 200)
 
+    def test_login_rate_limit(self):
+        username = "rate-limit-login-test"
+        ip = "192.0.2.101"
+        key = username_rate_key(username, ip)
+        cache.delete(key)
+
+        with patch("analysis.views.verify_turnstile", return_value=True):
+            for _ in range(5):
+                response = self.client.post(
+                    "/api/auth/login/",
+                    {"username": username, "password": "wrong-password"},
+                    format="json",
+                    HTTP_X_REAL_IP=ip,
+                )
+                self.assertEqual(response.status_code, 400)
+
+            response = self.client.post(
+                "/api/auth/login/",
+                {"username": username, "password": "wrong-password"},
+                format="json",
+                HTTP_X_REAL_IP=ip,
+            )
+            self.assertEqual(response.status_code, 429)
+
+        cache.delete(key)
+
+    def test_registration_rate_limit(self):
+        ip = "192.0.2.102"
+        digest = hashlib.sha256(ip.encode("utf-8")).hexdigest()
+        key = f"auth:register:ip:{digest}"
+        cache.delete(key)
+
+        with patch("analysis.views.verify_turnstile", return_value=True):
+            for _ in range(5):
+                response = self.client.post(
+                    "/api/auth/register/",
+                    {
+                        "username": "rate-limit-register-test",
+                        "password": "x",
+                    },
+                    format="json",
+                    HTTP_X_REAL_IP=ip,
+                )
+                self.assertEqual(response.status_code, 400)
+
+            response = self.client.post(
+                "/api/auth/register/",
+                {
+                    "username": "rate-limit-register-test",
+                    "password": "x",
+                },
+                format="json",
+                HTTP_X_REAL_IP=ip,
+            )
+            self.assertEqual(response.status_code, 429)
+
+        cache.delete(key)

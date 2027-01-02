@@ -1,12 +1,14 @@
 import json
 import os
 import requests
+import hashlib
 
 from pathlib import Path
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
@@ -22,8 +24,27 @@ from .models import Job, Question
 from .serializers import JobListSerializer, JobSerializer, QuestionSerializer
 from .storage import remove_context
 
-TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
+def increment_auth_counter(key, timeout):
+    cache.add(key, 0, timeout=timeout)
+    try:
+        return cache.incr(key)
+    except ValueError:
+        cache.add(key, 1, timeout=timeout)
+        return cache.get(key, 1)
 
+def username_rate_key(username, ip):
+    normalized = str(username).strip().casefold()
+    value = f"{normalized}:{ip}"
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return f"auth:login:failed:{digest}"
+
+def visitor_ip(request):
+    return (
+        request.META.get("HTTP_X_REAL_IP")
+        or request.META.get("REMOTE_ADDR", "unknown")
+    )
+
+TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 
 def verify_turnstile(token, request):
     if not settings.TURNSTILE_ENABLED:
@@ -46,9 +67,12 @@ def verify_turnstile(token, request):
         response.raise_for_status()
         result = response.json()
 
+        if not isinstance(result, dict):
+            return False
+
         return (
-            result.get("success") is True
-            and result.get("hostname") == "visionmind-ai.online"
+           result.get("success") is True
+           and result.get("hostname") == "visionmind-ai.online"
         )
 
     except (requests.RequestException, ValueError):
@@ -108,13 +132,29 @@ def signin(request):
             status=400,
         )
 
+    username = data.get("username", "")
+    counter_key = username_rate_key(username, visitor_ip(request))
+
+    if cache.get(counter_key, 0) >= 5:
+        return JsonResponse(
+            {"error": "Too many failed login attempts. Please try again in 15 minutes."},
+            status=429,
+        )
+
     user = authenticate(
         request,
-        username=data.get("username", ""),
+        username=username,
         password=data.get("password", ""),
     )
+
     if user is None:
-        return JsonResponse({"error": "Invalid username or password."}, status=400)
+        increment_auth_counter(counter_key, 15 * 60)
+        return JsonResponse(
+            {"error": "Invalid username or password."},
+            status=400,
+        )
+
+    cache.delete(counter_key)
     login(request, user)
     return JsonResponse({"user": {"id": user.id, "username": user.username}})
 
@@ -129,6 +169,17 @@ def signup(request):
             {"error": "Security verification failed. Please try again."},
             status=400,
         )
+
+    ip_digest = hashlib.sha256(visitor_ip(request).encode("utf-8")).hexdigest()
+    signup_key = f"auth:register:ip:{ip_digest}"
+
+    if cache.get(signup_key, 0) >= 5:
+        return JsonResponse(
+            {"error": "Too many registration attempts. Please try again later."},
+            status=429,
+        )
+
+    increment_auth_counter(signup_key, 60 * 60)
 
     name = str(data.get("username", "")).strip()
     pw = str(data.get("password", ""))
